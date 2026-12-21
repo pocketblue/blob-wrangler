@@ -470,6 +470,51 @@ fn mounted_partition(srcpath: &Path) -> Option<MountedPartition> {
     ))
 }
 
+/// Identify a filesystem by its superblock magic. Mounting with the right type
+/// first avoids a failed mount attempt per wrong type, each of which the
+/// kernel logs as an error.
+fn probe_filesystem_type(srcpath: &Path) -> Option<&'static str> {
+    let mut superblock = [0u8; 2048];
+    fs::File::open(srcpath)
+        .and_then(|mut file| file.read_exact(&mut superblock))
+        .ok()?;
+    filesystem_type_from_superblock(&superblock)
+}
+
+fn filesystem_type_from_superblock(superblock: &[u8]) -> Option<&'static str> {
+    let le16 = |offset: usize| {
+        superblock
+            .get(offset..offset + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let le32 = |offset: usize| {
+        superblock
+            .get(offset..offset + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let bytes = |offset: usize, len: usize| superblock.get(offset..offset + len);
+
+    if le16(1080) == Some(0xef53) {
+        return Some("ext4");
+    }
+    if le32(1024) == Some(0xe0f5_e1e2) {
+        return Some("erofs");
+    }
+    if le32(1024) == Some(0xf2f5_2010) {
+        return Some("f2fs");
+    }
+    if bytes(3, 8) == Some(b"EXFAT   ") {
+        return Some("exfat");
+    }
+    // FAT12/16 name the type at offset 54, FAT32 at offset 82.
+    if bytes(510, 2) == Some(&[0x55, 0xaa][..])
+        && (bytes(54, 3) == Some(b"FAT") || bytes(82, 3) == Some(b"FAT"))
+    {
+        return Some("vfat");
+    }
+    None
+}
+
 fn mount_srcpath(
     srcpath: &Path,
     mountpath: &Path,
@@ -481,8 +526,17 @@ fn mount_srcpath(
 
     let _res = fs::DirBuilder::new().recursive(true).create(mountpath);
 
+    // The detected type first, then the others in case detection was wrong.
+    let probed = probe_filesystem_type(srcpath);
+    let fstypes = probed.into_iter().chain(
+        MOUNT_FILESYSTEM_TYPES
+            .iter()
+            .copied()
+            .filter(|fstype| Some(*fstype) != probed),
+    );
+
     let mut last_error = None;
-    for fstype in MOUNT_FILESYSTEM_TYPES {
+    for fstype in fstypes {
         debug!(
             "Attempting to mount {} to {} as {}",
             srcpath.display(),
@@ -490,7 +544,7 @@ fn mount_srcpath(
             fstype
         );
 
-        match mount(Some(srcpath), mountpath, Some(*fstype), flags, None::<&str>) {
+        match mount(Some(srcpath), mountpath, Some(fstype), flags, None::<&str>) {
             Ok(()) => {
                 return Ok(MountedPartition::temporary(
                     mountpath.to_path_buf(),
@@ -1097,6 +1151,45 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn superblock_with(offset: usize, magic: &[u8]) -> Vec<u8> {
+        let mut superblock = vec![0u8; 2048];
+        superblock[offset..offset + magic.len()].copy_from_slice(magic);
+        superblock
+    }
+
+    #[test]
+    fn filesystem_type_from_superblock_detects_supported_types() {
+        let ext4 = superblock_with(1080, &0xef53u16.to_le_bytes());
+        assert_eq!(filesystem_type_from_superblock(&ext4), Some("ext4"));
+
+        let erofs = superblock_with(1024, &0xe0f5_e1e2u32.to_le_bytes());
+        assert_eq!(filesystem_type_from_superblock(&erofs), Some("erofs"));
+
+        let f2fs = superblock_with(1024, &0xf2f5_2010u32.to_le_bytes());
+        assert_eq!(filesystem_type_from_superblock(&f2fs), Some("f2fs"));
+
+        let mut exfat = superblock_with(3, b"EXFAT   ");
+        exfat[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(filesystem_type_from_superblock(&exfat), Some("exfat"));
+
+        let mut fat16 = superblock_with(54, b"FAT16   ");
+        fat16[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(filesystem_type_from_superblock(&fat16), Some("vfat"));
+
+        let mut fat32 = superblock_with(82, b"FAT32   ");
+        fat32[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(filesystem_type_from_superblock(&fat32), Some("vfat"));
+    }
+
+    #[test]
+    fn filesystem_type_from_superblock_rejects_unknown_data() {
+        assert_eq!(filesystem_type_from_superblock(&[0u8; 2048]), None);
+        // "FAT" without the boot sector signature is not enough.
+        let fat_name_only = superblock_with(54, b"FAT16   ");
+        assert_eq!(filesystem_type_from_superblock(&fat_name_only), None);
+        assert_eq!(filesystem_type_from_superblock(&[0u8; 16]), None);
+    }
 
     struct TestRoots {
         base: PathBuf,
